@@ -1,0 +1,6 @@
+gpt4all>=1.0.0
+mysql-connector-python>=8.0.32
+numpy>=1.26.0
+qdrant-client>=1.7.0
+sentence-transformers>=2.6.0
+tqdm>=4.66.0

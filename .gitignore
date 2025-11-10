@@ -1,0 +1,12 @@
+.venv/
+env/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.DS_Store
+llm_cache/
+qdrant_storage/
+.env
+.env.*
+
