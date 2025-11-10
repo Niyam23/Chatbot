@@ -51,100 +51,34 @@ class HybridChatbot:
             return None
 
     def answer(self, question: str) -> str:
+        print(f"🧠 MySQL Retriever received query: {question}")
+
         mysql_data = self.sql_db.query(question)
 
         if mysql_data:
+            response_text = None
             if isinstance(mysql_data, dict):
-                summary = mysql_data.get("summary")
-                rows = mysql_data.get("rows") or []
-            else:
-                summary = None
-                rows = mysql_data
-
-            if rows:
-                formatted_lines = []
-                for row in rows[:10]:
-                    name = row.get("name")
-                    if not name:
-                        name = " ".join(
-                            part
-                            for part in (
-                                row.get("first_name"),
-                                row.get("middle_name"),
-                                row.get("last_name"),
+                response_text = mysql_data.get("summary")
+                if not response_text:
+                    rows = mysql_data.get("rows") or []
+                    if rows:
+                        formatted_rows = []
+                        for row in rows[:10]:
+                            formatted_rows.append(
+                                ", ".join(f"{key}: {value}" for key, value in row.items())
                             )
-                            if part
-                        ).strip()
-                    if not name:
-                        name = row.get("employee_id", "Unknown")
+                        visible = len(formatted_rows)
+                        total = len(rows)
+                        context_parts = formatted_rows
+                        if total > visible:
+                            context_parts.append(f"(showing {visible} of {total} rows)")
+                        response_text = "\n".join(context_parts)
 
-                    department = row.get("department") or f"Dept ID {row.get('department_id', '-')}"
-                    role = row.get("role") or row.get("employee_type", "-")
-                    email = row.get("email", "-")
-                    phone = row.get("phone", "-")
-                    employee_id = row.get("employee_id", "-")
+            if not response_text:
+                response_text = "No matching data found."
 
-                    formatted_lines.append(
-                        f"- {name} (Employee ID: {employee_id}) works in {department} as {role} "
-                        f"(email: {email}, phone: {phone})"
-                    )
-
-                visible = len(formatted_lines)
-                total = len(rows)
-                context_lines = []
-                if summary:
-                    context_lines.append(summary)
-                context_lines.append("Employee data:")
-                context_lines.extend(formatted_lines)
-                if total > visible:
-                    context_lines.append(f"(showing {visible} of {total} employees)")
-                context = "\n".join(context_lines)
-
-                if self.llm:
-                    prompt = dedent(
-                        f"""
-                        You are an assistant for Gyro IT Solutions.
-
-                        Use the employee data provided below to answer the question.
-                        Do not invent information; rely only on the supplied records.
-
-                        DATA:
-                        {context}
-
-                        QUESTION: {question}
-
-                        ANSWER:
-                        """
-                    )
-                    try:
-                        response = self.llm.generate(prompt, max_tokens=220).strip()
-                        if response:
-                            return response
-                    except Exception:
-                        pass
-
-                return context
-
-            if summary:
-                if self.llm:
-                    prompt = dedent(
-                        f"""
-                        You are an assistant for Gyro IT Solutions.
-                        Respond to the user using the provided summary.
-
-                        SUMMARY: {summary}
-                        QUESTION: {question}
-
-                        ANSWER:
-                        """
-                    )
-                    try:
-                        response = self.llm.generate(prompt, max_tokens=120).strip()
-                        if response:
-                            return response
-                    except Exception:
-                        pass
-                return summary
+            print("✅ Staff table handled automatically.")
+            return {"summary": response_text}
 
         results = self.vector_db.search(question)
         results = self._filter_results(results)
@@ -216,7 +150,18 @@ def main() -> None:
             start = perf_counter()
             answer = bot.answer(question)
             elapsed = perf_counter() - start
-            print(answer)
+
+            if isinstance(answer, dict):
+                summary = answer.get("summary")
+                if summary:
+                    print(summary)
+                else:
+                    print(answer)
+            elif answer:
+                print(answer)
+            else:
+                print("No response generated.")
+
             print(f"(response time: {elapsed:.2f}s)")
     except KeyboardInterrupt:
         print("\nSession interrupted. Goodbye!")

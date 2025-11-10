@@ -15,6 +15,7 @@ except ModuleNotFoundError:  # pragma: no cover - runtime fallback
     Error = Exception  # type: ignore[assignment]
 
 from hybrid_config import HybridConfig
+from semantic_resolver import IntentResolver, Resolution
 
 
 _BASE_KEYWORDS = {
@@ -240,6 +241,59 @@ _GENERIC_TOKENS = {
     "positions",
 }
 
+_NAME_STOPWORDS = {
+    "give",
+    "show",
+    "tell",
+    "me",
+    "the",
+    "please",
+    "email",
+    "phone",
+    "information",
+    "details",
+    "info",
+    "about",
+    "employee",
+    "staff",
+    "id",
+    "what",
+    "is",
+    "of",
+    "for",
+    "contact",
+    "name",
+}
+
+_STAFF_FIELD_MAP = {
+    "first name": "first_name",
+    "middle name": "middle_name",
+    "last name": "last_name",
+    "qualification": "qualification",
+    "email": "email",
+    "phone": "phone",
+    "phone number": "phone",
+    "contact number": "phone",
+    "gender": "gender",
+    "department": "department_id",
+    "role": "role_id",
+    "designation": "designation_id",
+    "employee type": "employee_type",
+    "employee id": "employee_id",
+    "emp id": "employee_id",
+    "empid": "employee_id",
+    "emp": "employee_id",
+    "blood group": "blood_group",
+    "date of birth": "date_of_birth",
+    "date of joining": "date_of_joining",
+    "work experience": "work_exp",
+    "experience": "work_exp",
+    "years of experience": "work_exp",
+    "doctor fee": "doctor_fee",
+    "doctor registration": "doctor_registration_no",
+    "doctor registration number": "doctor_registration_no",
+}
+
 
 class MySQLRetriever:
     """Fetches employee-style data exclusively from MySQL."""
@@ -268,6 +322,7 @@ class MySQLRetriever:
         self._name_lookup: dict[str, str] = {}
         self._name_tokens: set[str] = set()
         self._table_columns_cache: dict[str, set[str]] = {}
+        self.intent_resolver = IntentResolver()
         self._refresh_all_rows()
 
     # ------------------------------------------------------------------ helpers
@@ -335,10 +390,10 @@ class MySQLRetriever:
                 if row.get("name")
             ]
 
-            for row in self._all_rows:
-                if row.get("name"):
-                    self._register_name(row["name"])
-            return
+        for row in self._all_rows:
+            if row.get("name"):
+                self._register_name(row["name"])
+        return
 
         # Build lookup tables for related metadata.
         department_lookup = self._build_lookup_table(
@@ -473,6 +528,118 @@ class MySQLRetriever:
             if row.get("department", "").lower() == normalized
         ]
 
+    def _fetch_staff_full_row(self, employee_id: str) -> Optional[dict]:
+        try:
+            self.cursor.execute(
+                "SELECT *, CONCAT_WS(' ', first_name, middle_name, last_name) AS full_name "
+                "FROM staffs WHERE employee_id = %s LIMIT 1",
+                (employee_id,),
+            )
+            return self.cursor.fetchone()
+        except Error:
+            return None
+
+    def _fetch_staff_by_name(self, name: str) -> Optional[dict]:
+        try:
+            self.cursor.execute(
+                """
+                SELECT *, CONCAT_WS(' ', first_name, middle_name, last_name) AS full_name
+                FROM staffs
+                WHERE CONCAT_WS(' ', first_name, middle_name, last_name) LIKE %s
+                LIMIT 1
+                """,
+                (f"%{name}%",),
+            )
+            return self.cursor.fetchone()
+        except Error:
+            return None
+
+    def _find_best_staff_match(self, question: str) -> Optional[dict]:
+        tokens = [
+            token
+            for token in _tokenize(question)
+            if len(token) > 1 and token not in _NAME_STOPWORDS
+        ]
+        if not tokens:
+            return None
+
+        like_phrase = "%" + " ".join(tokens) + "%"
+        try:
+            self.cursor.execute(
+                """
+                SELECT *, CONCAT_WS(' ', first_name, middle_name, last_name) AS full_name
+                FROM staffs
+                WHERE CONCAT_WS(' ', first_name, middle_name, last_name) LIKE %s
+                LIMIT 1
+                """,
+                (like_phrase,),
+            )
+            row = self.cursor.fetchone()
+            if row:
+                return row
+        except Error:
+            pass
+
+        query_name = " ".join(tokens)
+        best_row: Optional[dict] = None
+        best_score = 0.0
+
+        for row in self._all_rows:
+            candidate = row.get("name") or self._staff_subject(row)
+            if not candidate:
+                continue
+            score = difflib.SequenceMatcher(
+                None, query_name.lower(), candidate.lower()
+            ).ratio()
+            if score > best_score:
+                best_score = score
+                best_row = row
+
+        if best_row and best_row.get("employee_id") and best_score >= 0.5:
+            full_row = self._fetch_staff_full_row(best_row["employee_id"])
+            return full_row or best_row
+        return None
+
+    def _staff_subject(self, row: dict) -> str:
+        full = row.get("full_name")
+        if full:
+            return full
+        name = " ".join(
+            part
+            for part in (
+                row.get("first_name"),
+                row.get("middle_name"),
+                row.get("last_name"),
+            )
+            if part
+        ).strip()
+        if name:
+            return name
+        return row.get("employee_id", "the employee")
+
+    def _format_staff_attribute(
+        self,
+        question: str,
+        row: dict,
+        resolved_field: Optional[str] = None,
+    ) -> str:
+        question_lower = question.lower()
+
+        if resolved_field and resolved_field in row:
+            value = row.get(resolved_field)
+            subject = self._staff_subject(row)
+            label = resolved_field.replace("_", " ").title()
+            return f"{label} of {subject}: {value}"
+
+        for keyword, field in _STAFF_FIELD_MAP.items():
+            if keyword in question_lower and field in row:
+                value = row.get(field)
+                subject = self._staff_subject(row)
+                display_keyword = keyword.replace("_", " ").title()
+                return f"{display_keyword} of {subject}: {value}"
+
+        return self._format_full_record("staffs", row)
+
     def _format_full_record(self, table: str, row: dict) -> str:
         lines = []
         for key, value in row.items():
@@ -486,20 +653,9 @@ class MySQLRetriever:
 
         header = f"Complete {table.replace('_', ' ').title()} Record"
         if table == "staffs":
-            full_name = (
-                row.get("full_name")
-                or " ".join(
-                    s
-                    for s in (
-                        row.get("first_name", ""),
-                        row.get("middle_name", ""),
-                        row.get("last_name", ""),
-                    )
-                    if s
-                ).strip()
-            )
-            if full_name:
-                header += f": {full_name}"
+            subject = self._staff_subject(row)
+            if subject:
+                header += f": {subject}"
         return header + "\n" + "\n".join(lines)
 
     @staticmethod
@@ -596,16 +752,25 @@ class MySQLRetriever:
     # ------------------------------------------------------------------- public
     def query(self, question: str) -> Optional[dict]:
         self._refresh_all_rows()
-        direct_employee_info = self._query_by_employee_id_or_name(question)
+        normalized = _normalize_text(question)
+        print(f"🧠 MySQL Retriever received query: {question}")
+
+        resolution = self.intent_resolver.resolve(question, self._name_lookup)
+        resolved_field = resolution.field
+        resolved_person = resolution.person or self._extract_person(question)
+        resolved_table = resolution.table
+        resolved_intent = resolution.intent
+
+        direct_employee_info = self._query_by_employee_id_or_name(
+            question, resolved_field, resolved_person
+        )
         if direct_employee_info:
             return direct_employee_info
-        normalized = _normalize_text(question)
-        auto_result = self._intelligent_auto_query(question)
-        if auto_result and auto_result.get("rows"):
-            return auto_result
-        staff_result = self._query_staff_table(question)
-        if staff_result:
-            return staff_result
+
+        if resolved_table == "staffs" or resolved_intent == "staff_attribute":
+            staff_result = self._query_staff_table(question, resolved_field, resolved_person)
+            if staff_result:
+                return staff_result
 
         lab_response = self._query_lab_results(question)
         if lab_response:
@@ -749,7 +914,12 @@ class MySQLRetriever:
         summary = f"Results from table '{matched_table}':\n" + "\n".join(lines[:5])
         return {"summary": summary, "rows": rows}
 
-    def _query_staff_table(self, question: str) -> Optional[dict]:
+    def _query_staff_table(
+        self,
+        question: str,
+        resolved_field: Optional[str] = None,
+        resolved_person: Optional[str] = None,
+    ) -> Optional[dict]:
         normalized = _normalize_text(question)
 
         if "how many" in normalized or "count" in normalized:
@@ -762,57 +932,14 @@ class MySQLRetriever:
 
         if "show all" in normalized or "list all" in normalized or "all employees" in normalized:
             try:
-                self.cursor.execute(
-                    "SELECT employee_id, first_name, middle_name, last_name, email FROM staffs LIMIT 50"
-                )
+                self.cursor.execute("SELECT * FROM staffs LIMIT 100")
                 rows = self.cursor.fetchall()
             except Error as exc:
                 return {"summary": f"MySQL error while listing staff: {exc}", "rows": []}
 
-            summary_lines = []
-            for r in rows:
-                name = " ".join(
-                    s for s in (r.get("first_name"), r.get("middle_name"), r.get("last_name")) if s
-                )
-                summary_lines.append(
-                    f"- {r.get('employee_id','')} | {name.strip()} | {r.get('email','')}"
-                )
-            summary = "All Employees:\n" + "\n".join(summary_lines)
+            summaries = [self._format_full_record("staffs", row) for row in rows]
+            summary = "All Employees (first 100):\n\n" + "\n\n".join(summaries)
             return {"summary": summary.strip(), "rows": rows}
-
-        emp_id_match = re.search(r"(emp\s*\d{1,6}|emp\d{1,6})", normalized)
-        if emp_id_match:
-            employee_id = emp_id_match.group(0).replace(" ", "").upper()
-            try:
-                self.cursor.execute(
-                    "SELECT * FROM staffs WHERE employee_id = %s", (employee_id,)
-                )
-                row = self.cursor.fetchone()
-            except Error as exc:
-                return {"summary": f"MySQL error while fetching employee info: {exc}", "rows": []}
-
-            if row:
-                return {"summary": self._format_full_record("staffs", row), "rows": [row]}
-
-        name_match = re.search(r"(?:of|for|about)\s+([a-zA-Z\s\.]+)", question)
-        if name_match:
-            full_name = name_match.group(1).strip()
-            try:
-                self.cursor.execute(
-                    """
-                    SELECT *
-                    FROM staffs
-                    WHERE CONCAT_WS(' ', first_name, middle_name, last_name) LIKE %s
-                    LIMIT 1
-                    """,
-                    (f"%{full_name}%",),
-                )
-                row = self.cursor.fetchone()
-            except Error as exc:
-                return {"summary": f"MySQL error while fetching employee info: {exc}", "rows": []}
-
-            if row:
-                return {"summary": self._format_full_record("staffs", row), "rows": [row]}
 
         try:
             self.cursor.execute("SHOW COLUMNS FROM staffs")
@@ -820,47 +947,83 @@ class MySQLRetriever:
         except Error as exc:
             return {"summary": f"MySQL error while introspecting staff columns: {exc}", "rows": []}
 
-        matched_columns = [col for col in columns if col in normalized]
+        matched_columns: list[str] = []
+        for col in columns:
+            spaced = col.replace("_", " ")
+            if col in normalized or spaced in normalized:
+                matched_columns.append(col)
+
+        emp_id_match = re.search(r"(emp\s*\d{1,6}|emp\d{1,6})", normalized)
+        name_match = re.search(r"(?:of|for|about)\s+([a-zA-Z\s\.]+)", question)
+
+        candidate_row: Optional[dict] = None
+
+        if emp_id_match:
+            employee_id = emp_id_match.group(0).replace(" ", "").upper()
+            candidate_row = self._fetch_staff_full_row(employee_id)
+            if candidate_row:
+                summary = self._format_staff_attribute(question, candidate_row, resolved_field or "employee_id")
+                return {"summary": summary, "rows": [candidate_row]}
+
+        if resolved_person:
+            candidate_row = self._fetch_staff_by_name(resolved_person)
+
+        if not candidate_row and name_match:
+            full_name = name_match.group(1).strip()
+            candidate_row = self._fetch_staff_by_name(full_name)
+
+        if not candidate_row:
+            candidate_row = self._find_best_staff_match(question)
+
+        if candidate_row:
+            summary = self._format_staff_attribute(question, candidate_row, resolved_field)
+            return {"summary": summary, "rows": [candidate_row]}
+
         if matched_columns:
             column = matched_columns[0]
-            name_match = re.search(r"(?:of|for|about)\s+([a-zA-Z\s\.]+)", question)
-            emp_id_match = re.search(r"(emp\s*\d{1,6}|emp\d{1,6})", normalized)
             try:
                 if emp_id_match:
                     employee_id = emp_id_match.group(0).replace(" ", "").upper()
-                    sql = f"SELECT {column} FROM staffs WHERE employee_id = %s"
-                    params = (employee_id,)
+                    self.cursor.execute(
+                        """
+                        SELECT *, CONCAT_WS(' ', first_name, middle_name, last_name) AS full_name
+                        FROM staffs
+                        WHERE employee_id = %s
+                        LIMIT 1
+                        """,
+                        (employee_id,),
+                    )
                 elif name_match:
                     person = name_match.group(1).strip()
-                    sql = f"""
-                        SELECT {column}, CONCAT_WS(' ', first_name, middle_name, last_name) AS full_name
+                    self.cursor.execute(
+                        """
+                        SELECT *, CONCAT_WS(' ', first_name, middle_name, last_name) AS full_name
                         FROM staffs
                         WHERE CONCAT_WS(' ', first_name, middle_name, last_name) LIKE %s
                         LIMIT 1
-                    """
-                    params = (f"%{person}%",)
+                        """,
+                        (f"%{person}%",),
+                    )
                 else:
-                    return None
-
-                self.cursor.execute(sql, params)
+                    hint_row = self._find_best_staff_match(question)
+                    if not hint_row or not hint_row.get("employee_id"):
+                        return None
+                    self.cursor.execute(
+                        """
+                        SELECT *, CONCAT_WS(' ', first_name, middle_name, last_name) AS full_name
+                        FROM staffs
+                        WHERE employee_id = %s
+                        LIMIT 1
+                        """,
+                        (hint_row["employee_id"],),
+                    )
                 row = self.cursor.fetchone()
             except Error as exc:
-                return {"summary": f"MySQL error while fetching attribute: {exc}", "rows": []}
+                return {"summary": f"MySQL error while fetching employee info: {exc}", "rows": []}
 
             if row:
-                value = row.get(column)
-                if name_match:
-                    person = name_match.group(1).strip()
-                    return {
-                        "summary": f"{column.replace('_',' ').title()} of {person}: {value}",
-                        "rows": [row],
-                    }
-                if emp_id_match:
-                    employee_id = emp_id_match.group(0).replace(" ", "").upper()
-                    return {
-                        "summary": f"{column.replace('_',' ').title()} of {employee_id}: {value}",
-                        "rows": [row],
-                    }
+                summary = self._format_staff_attribute(question, row, resolved_field or column)
+                return {"summary": summary, "rows": [row]}
 
         if "joined after" in normalized:
             year_match = re.search(r"\b(20\d{2})\b", normalized)
@@ -973,64 +1136,41 @@ class MySQLRetriever:
 
         return self._prepare_rows(fuzzy_matches)
 
-    def _query_by_employee_id_or_name(self, question: str) -> Optional[dict]:
+    def _query_by_employee_id_or_name(
+        self,
+        question: str,
+        resolved_field: Optional[str] = None,
+        resolved_person: Optional[str] = None,
+    ) -> Optional[dict]:
         normalized = _normalize_text(question)
         emp_id_match = re.search(r"(emp\s*\d{1,5}|emp\d{1,5})", normalized)
 
         if emp_id_match:
             employee_id = emp_id_match.group(0).replace(" ", "").upper()
-            try:
-                self.cursor.execute("SELECT * FROM staffs WHERE employee_id = %s", (employee_id,))
-                row = self.cursor.fetchone()
-            except Error as exc:
-                return {"summary": f"MySQL error while fetching employee info: {exc}", "rows": []}
-
+            row = self._fetch_staff_full_row(employee_id)
             if row:
-                summary = self._format_full_record("staffs", row)
+                summary = self._format_staff_attribute(question, row, resolved_field)
                 return {"summary": summary, "rows": [row]}
 
-        # Try direct matches using cached names
+        if resolved_person:
+            row = self._fetch_staff_by_name(resolved_person)
+            if row:
+                summary = self._format_staff_attribute(question, row, resolved_field)
+                return {"summary": summary, "rows": [row]}
+
         for alias, canonical in self._name_lookup.items():
             if alias and alias in normalized:
                 match = next((item for item in self._all_rows if item.get("name") == canonical), None)
-                if match:
-                    try:
-                        self.cursor.execute(
-                            "SELECT * FROM staffs WHERE employee_id = %s",
-                            (match.get("employee_id"),),
-                        )
-                        row = self.cursor.fetchone()
-                    except Error as exc:
-                        return {"summary": f"MySQL error while fetching employee info: {exc}", "rows": []}
+                if match and match.get("employee_id"):
+                    row = self._fetch_staff_full_row(match["employee_id"])
+                    if row:
+                        summary = self._format_staff_attribute(question, row, resolved_field)
+                        return {"summary": summary, "rows": [row]}
 
-                if row:
-                    summary = self._format_full_record("staffs", row)
-                    return {"summary": summary, "rows": [row]}
-
-        # Fallback fuzzy matching on name tokens
-        name_tokens = [token for token in _tokenize(question) if len(token) > 2]
-        for token in name_tokens:
-            like_pattern = f"%{token}%"
-            try:
-                self.cursor.execute(
-                    """
-                    SELECT *
-                    FROM staffs
-                    WHERE first_name LIKE %s
-                       OR middle_name LIKE %s
-                       OR last_name LIKE %s
-                       OR CONCAT_WS(' ', first_name, middle_name, last_name) LIKE %s
-                    LIMIT 1
-                    """,
-                    (like_pattern, like_pattern, like_pattern, like_pattern),
-                )
-                row = self.cursor.fetchone()
-            except Error as exc:
-                return {"summary": f"MySQL error while fetching employee info: {exc}", "rows": []}
-
-            if row:
-                summary = self._format_full_record("staffs", row)
-                return {"summary": summary, "rows": [row]}
+        candidate_row = self._find_best_staff_match(question)
+        if candidate_row:
+            summary = self._format_staff_attribute(question, candidate_row, resolved_field)
+            return {"summary": summary, "rows": [candidate_row]}
 
         return None
 
